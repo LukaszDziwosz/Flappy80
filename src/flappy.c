@@ -79,8 +79,11 @@ char state, phase, previous_keys, death_delay, flash, speed, scroll;
    During play the pages flip only when pipes cross a character boundary;
    the next pipe positions are drawn on the hidden page beforehand. */
 char page, flip, stepped, prerendered;
-/* field() rewrote the shadow: the next blank copies the whole displayed
-   page to the hidden one instead of writing cell by cell. */
+/* After a redraw the next blank copies the displayed page to the hidden
+   one instead of writing cell by cell: REDRAWN_ALL after field() copies the
+   whole page, REDRAWN_PANEL after clear_panel() only the panel's cells. */
+#define REDRAWN_ALL 1
+#define REDRAWN_PANEL 2
 char redrawn;
 static unsigned random_state = 0xace1;
 static char screen[CELLS], attr[CELLS], marked[CELLS];
@@ -495,20 +498,90 @@ static void banner(void)
     }
 }
 
+/* Rows top..bottom-1, columns left..right-1 of the field, as background()
+   would draw each cell, but a row at a time: fill the row, lay each pipe's
+   columns over it, then pass only the cells that differ to physical_cell().
+   A row with no pipe in range is compared with its one tile directly.
+   Calling background() per cell tested all four pipes for each of the 2000
+   cells, which froze start, resume and retry for almost half a second.
+   The caller sets redrawn: the hidden page is then refreshed by block
+   copies. */
+static void redraw(char top, char bottom, char left, char right)
+{
+    static char row_g[COLS], row_c[COLS];
+    char x, y, i, g, col, n, k, from, to, piped, *sp, *ap;
+    const char *tiles;
+    unsigned a;
+    bird_stale = 1;
+    n = right - left;
+    for (y = top; y < bottom; ++y) {
+        g = 32; col = 4;
+        if (y == GROUND) { g = GRASS; col = 5; }
+        else if (y > GROUND) { g = 0; col = DIRT_COLOUR; }
+        a = row_addr[y];
+        sp = screen + a; ap = attr + a;
+        piped = 0;
+        if (y < GROUND)
+            for (i = 0; i < NPIPES; ++i) {
+                /* Columns x-1..x+7, from the prerender's tile rows: a body
+                   row is sky at both ends and keeps the sky colour. */
+                int px = pipes[i].x - 1;
+                char gap = pipes[i].gap;
+                if (y >= gap && y < gap + GAP) continue;
+                if (px + 9 <= left || px >= right) continue;
+                if (!piped) {
+                    memset(row_g + left, g, n); memset(row_c + left, col, n);
+                    piped = 1;
+                }
+                from = px < left ? left - px : 0;
+                to = px + 9 > right ? right - px : 9;
+                if (y == gap - 1 || y == gap + GAP) {
+                    tiles = pipe_tiles[1];
+                    for (k = from; k < to; ++k) {
+                        row_g[px + k] = tiles[k]; row_c[px + k] = 5;
+                    }
+                } else {
+                    tiles = pipe_tiles[0];
+                    for (k = from; k < to; ++k) row_g[px + k] = tiles[k];
+                }
+            }
+        if (!piped) {
+            for (x = left; x < right; ++x)
+                if (sp[x] != g || ap[x] != col) physical_cell(a + x, g, col);
+            continue;
+        }
+        for (x = left; x < right; ++x)
+            if (sp[x] != row_g[x] || ap[x] != row_c[x])
+                physical_cell(a + x, row_g[x], row_c[x]);
+    }
+}
+
+/* Back to play from the title or pause: only the panel covered the field. */
+static void clear_panel(void)
+{
+    if (!redrawn) redrawn = REDRAWN_PANEL;
+    redraw(panel_y, panel_y + PANEL_H, PANEL_X, PANEL_X + PANEL_W);
+}
+
 static void field(void)
 {
-    char x, y;
-    redrawn = 1; bird_stale = 1;
-    for (y = 0; y < ROWS; ++y)
-        for (x = 0; x < COLS; ++x) background(x, y);
+    redrawn = REDRAWN_ALL;
+    redraw(0, ROWS, 0, COLS);
     cell(HUD_SCORE_X - 2, HUD_ROW, HUD_S, DIRT_COLOUR);
     cell(HUD_BEST_X - 2, HUD_ROW, HUD_B, DIRT_COLOUR);
     number(HUD_SCORE_X, score); number(HUD_BEST_X, best);
 }
 
-static void reset_game(void)
+/* A new game: the pipes start off screen. With full clear, field() draws
+   every cell (at startup the shadow is empty). On a retry only the old
+   pipes' columns and the game-over panel differ from the new field: the
+   bird and the score are redrawn below, and nothing else changes during
+   a game. */
+static void reset_game(char full)
 {
     char i;
+    int old[NPIPES];
+    for (i = 0; i < NPIPES; ++i) old[i] = pipes[i].x;
     score = 0; velocity = 0; bird_y = 88 * 16; phase = 0;
     speed = SPEED_START; scroll = 0;
     for (i = 0; i < NPIPES; ++i) {
@@ -519,7 +592,19 @@ static void reset_game(void)
 #endif
         pipes[i].gap = gap_next(); pipes[i].passed = 0;
     }
-    field(); bird_draw();
+    if (full) field();
+    else {
+        redrawn = REDRAWN_ALL;
+        for (i = 0; i < NPIPES; ++i) {
+            int left = old[i] - 1, right = old[i] + 8;
+            if (left < PL) left = PL;
+            if (right > PR) right = PR;
+            if (left < right) redraw(0, GROUND, left, right);
+        }
+        redraw(panel_y, panel_y + PANEL_H, PANEL_X, PANEL_X + PANEL_W);
+        number(HUD_SCORE_X, score);
+    }
+    bird_draw();
 }
 
 /* Leaving play: flash the sky, freeze the pipes and let the bird fall. */
@@ -542,7 +627,7 @@ static void update_game(char held)
     previous_keys = held;
     if (state == DEAD) {
         if (death_delay) --death_delay;
-        else if (pressed & 1) { state = PLAY; reset_game(); velocity = -34; sound_flap(); }
+        else if (pressed & 1) { state = PLAY; reset_game(0); velocity = -34; sound_flap(); }
         return;
     }
     if (state == DYING) {
@@ -557,12 +642,12 @@ static void update_game(char held)
     if (state == READY) {
         ++random_state;
         if (pressed & 1) {
-            state = PLAY; field(); velocity = -34; bird_draw(); sound_flap();
+            state = PLAY; clear_panel(); velocity = -34; bird_draw(); sound_flap();
         }
         return;
     }
     if (pressed & 2) {
-        if (state == PAUSE) { state = PLAY; field(); bird_draw(); }
+        if (state == PAUSE) { state = PLAY; clear_panel(); bird_draw(); }
         else { state = PAUSE; banner(); }
         return;
     }
@@ -778,20 +863,43 @@ void show_frame(void)
     ++frame_count;
     if (!flip && front_count) write_cells(page ? PAGE2 : 0, 3);
     if (!flip && redrawn) {
-        /* After a full redraw the displayed page is the shadow: copy it all
-           to the hidden page (both planes, 8 x 250 bytes each) and drop the
-           hidden marks, instead of ~1000 cell writes at the next flip. */
+        /* After a redraw the displayed page is the shadow: copy it to the
+           hidden page and drop the hidden marks, instead of cell writes at
+           the next flip. A full redraw copies both planes, 8 x 250 bytes
+           each. Leaving the title or pause, only the panel's cells changed
+           since the pages last matched (other changes are marked for the
+           hidden page), so only its rows are copied and unmarked. */
         unsigned a, base = page ? 0 : PAGE2, shown = page ? PAGE2 : 0;
+        unsigned *d, *out, *end;
+        char y, x;
         copy_reset();
-        for (a = 0; a < CELLS; a += 250) {
-            vdc_copy(base + a, shown + a, 250);
-            vdc_copy(base + ATTR + a, shown + ATTR + a, 250);
+        if (redrawn == REDRAWN_ALL) {
+            for (a = 0; a < CELLS; a += 250) {
+                vdc_copy(base + a, shown + a, 250);
+                vdc_copy(base + ATTR + a, shown + ATTR + a, 250);
+            }
+            for (a = 0; a < dirty_count; ++a) marked[dirty[a]] = 0;
+            dirty_count = 0;
+        } else {
+            for (y = panel_y; y < panel_y + PANEL_H; ++y) {
+                a = row_addr[y] + PANEL_X;
+                vdc_copy(base + a, shown + a, PANEL_W);
+                vdc_copy(base + ATTR + a, shown + ATTR + a, PANEL_W);
+                for (x = 0; x < PANEL_W; ++x) marked[a + x] = 0;
+            }
+            end = dirty + dirty_count;
+            for (d = out = dirty; d != end; ++d)
+                if (marked[*d]) *out++ = *d;
+            dirty_count = out - dirty;
         }
-        for (a = 0; a < dirty_count; ++a) marked[dirty[a]] = 0;
-        dirty_count = 0;
         redrawn = 0;
         /* The copy also replaced any pipes already drawn ahead. */
         prerendered = 0;
+        /* This frame's cell writes and copies may end inside the next
+           blank: timed from here, wait_frame takes that blank as used and
+           waits for a whole one, so the bird pose is never loaded across
+           the end of a blank. */
+        show_time = stopwatch();
     }
 #ifndef BIRDLAB
     /* All at once, right after the step: the frames after a step have time
@@ -882,7 +990,7 @@ int main(void)
     vdc_reg_write(VDCR_COLOR, 0x06);
     for (i = 0; i < ROWS; ++i) row_addr[i] = i * COLS;
     state = READY;
-    reset_game();   /* field() fills the whole shadow */
+    reset_game(1);   /* field() fills the whole shadow */
     banner();
     /* Initialize both screen pages while the display is disabled. */
     for (x = 0; x < 2; ++x) {

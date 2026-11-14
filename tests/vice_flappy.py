@@ -543,6 +543,55 @@ def profile_phases(m, syms, frames=200, flight=False):
           f'  blank overruns {int.from_bytes(m.memory(syms["blank_overruns"],2),"little")}')
 
 
+def measure_transitions(m, syms):
+    """Time the main-loop iterations around start, pause/resume and retry.
+
+    Each of these redraws the whole field, so the frame after the press
+    is the longest one in the game. Prints the three loop intervals that
+    follow each press (1 MHz clocks; one refresh is about 16,770).
+    """
+    def value(name, size=2):
+        return int.from_bytes(m.memory(syms[name], size), 'little')
+    key_cp = m.checkpoint(syms['keys'])
+    m.next_frame()
+    m.write(0xdd0e, b'\0\0', 3)
+    m.write(0xdd04, b'\xff'*4, 3)
+    m.write(0xdd0f, b'\x51', 3)
+    m.write(0xdd0e, b'\x11', 3)
+    def clock():
+        return 0xffffffff - int.from_bytes(m.memory(0xdd04, 4, 3), 'little')
+    def held(mask):
+        m.write(syms['keys'], bytes([0xa9, mask, 0x60]))
+    def press(label, mask):
+        # Stopped at keys(): the next iteration is the one that sees it.
+        t = [clock()]
+        held(mask)
+        for _ in range(3):
+            m.next_frame()
+            held(0)
+            t.append(clock())
+        gaps = [(b - a) & 0xffffffff for a, b in zip(t, t[1:])]
+        print(f'{label:8s} loop clocks after the press: {gaps} '
+              f'(worst {max(gaps)/1000:.1f} ms; blank overruns so far '
+              f'{value("blank_overruns")})', flush=True)
+        return max(gaps)
+    held(0)
+    for _ in range(5): m.next_frame()
+    worst = [press('start', 1)]
+    for _ in range(20): m.next_frame()
+    press('pause', 2)
+    for _ in range(5): m.next_frame()
+    worst.append(press('resume', 2))
+    for _ in range(400):
+        m.next_frame()
+        if value('state', 1) == 2: break
+    assert value('state', 1) == 2
+    for _ in range(40): m.next_frame()
+    worst.append(press('retry', 1))
+    m.cmd(0x13, struct.pack('<I', key_cp))
+    print(f'Worst transition loop: {max(worst)/1000:.1f} ms', flush=True)
+
+
 def check_vdc_memory(m, syms):
     """Read through the VDC data port, including on physical 16 KB models.
 
@@ -587,6 +636,8 @@ if __name__ == '__main__':
                         help='measure per-phase CPU clocks over N frames and exit')
     parser.add_argument('--profile-flight', action='store_true',
                         help='with --profile, start a game so active-play frames are sampled')
+    parser.add_argument('--transitions', action='store_true',
+                        help='time the frames after start, resume and retry and exit')
     parser.add_argument('--port', type=int, default=6513)
     parser.add_argument('--flight-frames', type=int, default=500)
     args = parser.parse_args()
@@ -615,6 +666,8 @@ if __name__ == '__main__':
                     time.sleep(0.1)
             if args.memory_only:
                 check_vdc_memory(m, syms)
+            elif args.transitions:
+                measure_transitions(m, syms)
             elif args.profile:
                 profile_phases(m, syms, args.profile, flight=args.profile_flight)
             else:

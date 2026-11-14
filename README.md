@@ -18,7 +18,7 @@ make run
 A prebuilt [`build/flappy.prg`](build/flappy.prg) is included in the
 repository, so you can play without building.
 
-Load `build/flappy.prg` on a C128 with an 80-column RGBI display. From BASIC 7,
+Load `flappy.prg` on a C128 with an 80-column RGBI display. From BASIC 7,
 use `LOAD"FLAPPY.PRG",8,1` followed by `RUN` (with the file on your disk).
 This version requires a **64 KB VDC**, such as the C128 DCR configuration in
 VICE.
@@ -135,6 +135,18 @@ course, art, game state logic and frame pacing are new.
   show, `wait_frame()` returns at once and the frame is shown in what is
   left of that blank, instead of waiting a whole frame more. A flip frame
   never does this: it waits out the blank before selecting the page.
+- Start, resume and retry redraw the field without stalling. `redraw()`
+  builds the field a row at a time over a rectangle (a fill, then each
+  pipe's columns from the prerender's tile rows; a row with no pipe in range
+  is compared with its one tile) and passes only differing cells on. Leaving
+  the title or pause redraws only the panel's cells and copies only those
+  rows to the hidden page; a retry redraws the old pipes' columns and the
+  game-over panel, since the new pipes start off screen. Measured in VICE
+  (`--transitions`), the longest loop iteration after the press went from
+  437 ms to 81 ms at start, 436 to 84 ms at resume and 458 to 127 ms at
+  retry; what remains is mostly cell writes to the displayed page. After
+  such a redraw the frame restarts the stopwatch, so the next frame waits
+  for a whole blank instead of loading the bird pose across its end.
 - Quit restores the original font at `$2000`, VDC timing/display registers, CIA
   port and timer configuration, VIC display and CPU speed, and silences all
   SID voices. The VDC registers are restored counting down: Oscar64 1.32
@@ -192,6 +204,9 @@ make test
 python3 -B tests/vice_flappy.py --memory-only --ram 64
 python3 -B tests/vice_flappy.py --memory-only --ram 16
 
+# Longest frames after start, pause, resume and retry:
+python3 -B tests/vice_flappy.py --transitions
+
 # Per-phase CPU clocks during active play:
 python3 -B tests/vice_flappy.py --profile 400 --profile-flight
 
@@ -214,12 +229,12 @@ leaving both pages clean (the hidden one after the restart's page copy) and
 the next steps pixel-exact, non-lethal ceiling clamping, the free-fall and
 game-over cadence, and font/register/speed restoration.
 
-Results on 2026-10-02 (VICE, 64 KB VDC, 3-pixel starting-speed trial):
+Results on 2026-11-14 (VICE, 64 KB VDC, 3-pixel starting-speed trial):
 
 | Configuration | Displayed updates/sec | Simulation ticks/sec | Free fall and game over | Checks |
 | --- | ---: | ---: | ---: | --- |
-| PAL | 59.71 | 71.65 | 57.91 fps | All pass |
-| NTSC | 59.69 | 71.63 | 57.86 fps | All pass |
+| PAL | 59.78 | 71.74 | 58.10 fps | All pass, 0 blank overruns |
+| NTSC | 59.77 | 71.73 | 57.95 fps | All pass, 0 blank overruns |
 
 The VDC refreshes at about 59.63 Hz with this timing. The faster simulation
 keeps displayed updates close to that rate in the 500-frame autopilot check;
@@ -232,12 +247,7 @@ sampled at `keys()`, after the blank work, so a step frame (whose blank does
 the prerendering) reads long and the frame after it short; their sum is two
 refreshes.
 
-VICE times VDC block copies during active display about three times faster
-than a real C128 (`bench/vdcbench.c`: 255 bytes take 1501 µs on hardware
-versus 462 µs in VICE; in vertical blank both take about 380 µs). The game has
-been played extensively on a real C128, including the bird, full-screen
-layout, panels and three-voice sound; the latest VDC write speed-ups
-(streamed cell writes and narrower bird rewrites) and the 120% pace/pitch
-tuning have been checked in VICE alone. Control tests inject the
+The game has been played extensively on a real C128, including the bird,
+full-screen layout, panels and three-voice sound. Control tests inject the
 key-scanner result. Audio checks inspect SID registers; they do not assess
 the sound by ear. Screenshots and emulator logs are saved in `build/`.

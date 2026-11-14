@@ -1,0 +1,4 @@
+# Test screenshots and emulator logs written by tests/vice_flappy.py
+build/*.png
+build/vice-*-64k.log
+build/vice-*-16k.log
